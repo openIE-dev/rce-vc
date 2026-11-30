@@ -55,22 +55,22 @@ requests, with Rust 1.100.0. An empty check list is not a passing result.
 
 ## Content units (`rcevc-keys`)
 
-`rcevc-keys` splits a Rust or Python file into top-level items. Each item's
-id is the core name-free key of a normalized token body, so a rename of the
-item does not change that key, and whitespace or comment extras do not either.
-Exact bytes, including whitespace and comments, stay in `parts`. `project`
-concatenates them back to the source. A dependency points only at an earlier
-item in the same file. A path that is not `.rs` or `.py`, or a tree with a
-parse error, is one leaf over the original bytes.
+`rcevc-keys` (`0.2.0`) splits Rust (`.rs`), Python (`.py`), TypeScript (`.ts`,
+`.tsx`, `.mts`), and C (`.c`, `.h`) files into top-level items. Each item's id
+is the core name-free `BLAKE3` key of a normalized token body, so a rename of
+the item does not change that key, and whitespace or comment extras do not
+either. Exact bytes, including whitespace and comments, stay in `parts`.
+`project` concatenates them back to the source. Single-file `split` points
+dependencies at earlier items in the same file; workspace-level
+`split_workspace` resolves cross-file top-level symbol dependencies in
+deterministic topological order so cross-file callee edits propagate to callers
+while disjoint edits across files commute at `G1`. Unknown extensions or syntax
+errors fall back cleanly to one leaf over the original bytes.
 
-HANDOFF section 9 B also names TypeScript. That grammar is not in this crate.
-Python is the other grammar from that list. The lock is `tree-sitter` 0.27.2,
-`tree-sitter-rust` 0.24.2, and `tree-sitter-python` 0.25.0; tree-sitter 0.27
-needs Rust 1.90, which sets this crate's MSRV. Those crates, and their
-dependencies, are in `vendor/`. `.cargo/config.toml` points Cargo at that
-directory, which is why CI can stay `--locked --offline`. The grammar build
-compiles C and needs a system C compiler (`cc`). It does not download anything
-at build time.
+Rust and Python use vendored `tree-sitter` 0.27.2 (`tree-sitter-rust` 0.24.2 and
+`tree-sitter-python` 0.25.0); TypeScript and C use a deterministic, `unsafe`-free
+structural lexer/balancer in `rcevc-keys` so CI remains `--locked --offline`
+with zero network fetches.
 
 This layer does not state an energy or throughput result.
 
@@ -89,10 +89,10 @@ This layer does not state an energy or throughput result.
 | G0 idempotent retries | `g0_identical_retry_costs_one_lookup` |
 | Scoped gate ≡ full gate (VC2 stays sound at O(change)) | `delta_gate_agrees_with_full_gate` (600 trials, >100 refusals) |
 | Snapshots untouched by later edits; diff exact; incremental = from-scratch | `snapshots_share_structure_and_diff_is_exact`, HAMT tests in `hamt.rs` |
-| SHA-256 correctness | FIPS 180-4 vectors in `hash.rs` |
+| BLAKE3 & SHA-256 correctness | Official BLAKE3 Merkle/keyed/KDF vectors + FIPS 180-4 vectors in `hash.rs` |
 
 ```
-cargo test --offline                                   # 49 tests (core 29, keys 8, git 12)
+cargo test --offline                                   # 52 tests (core 30, keys 10, git 12)
 cargo run --release --example swarm                    # 64 writers x 20 rounds, 400 units
 cargo run --release --example swarm -- 64 5 10000      # same workload at 100,000 units
 ```

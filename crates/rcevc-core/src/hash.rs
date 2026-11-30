@@ -1,10 +1,12 @@
 //! Digests and canonical encoding.
 //!
-//! SHA-256 (FIPS 180-4) implemented on `std` alone so the core has no
-//! dependencies. The design target for internal keys is BLAKE3; swapping it
-//! in changes only this module. Every hashed value goes through [`Enc`], a
-//! length-prefixed, domain-separated encoding, so no two distinct values
-//! share an encoding.
+//! Both BLAKE3 (1024-byte Merkle chunk tree, keyed hash, and KDF) and SHA-256
+//! (FIPS 180-4) are implemented on `std` alone so the core has zero external
+//! dependencies and `#![forbid(unsafe_code)]`. Internal content and Merkle keys
+//! use BLAKE3 via [`Enc::finish`]; FIPS 180-4 SHA-256 remains available via
+//! [`sha256`] and [`Enc::finish_sha256`]. Every hashed value goes through
+//! [`Enc`], a length-prefixed, domain-separated encoding, so no two distinct
+//! values share an encoding.
 
 use std::fmt::{self, Write};
 
@@ -162,16 +164,305 @@ impl Enc {
             None => self.u8(0),
         }
     }
-    /// Hash the encoding.
+    /// Hash the encoding with BLAKE3 (the canonical internal digest).
     pub fn finish(&self) -> Digest {
+        blake3(&self.buf)
+    }
+    /// Hash the encoding explicitly with BLAKE3.
+    pub fn finish_blake3(&self) -> Digest {
+        blake3(&self.buf)
+    }
+    /// Hash the encoding explicitly with FIPS 180-4 SHA-256.
+    pub fn finish_sha256(&self) -> Digest {
         sha256(&self.buf)
     }
-    /// Borrow the encoded bytes. The digest of a value is [`sha256`] of this
+    /// Hash the encoding under the chosen [`HashAlg`].
+    pub fn finish_with(&self, alg: HashAlg) -> Digest {
+        match alg {
+            HashAlg::Blake3 => blake3(&self.buf),
+            HashAlg::Sha256 => sha256(&self.buf),
+        }
+    }
+    /// Borrow the encoded bytes. The digest of a value is [`blake3`] of this
     /// slice; callers that store the bytes beside the digest use the same
     /// slice.
     pub fn as_slice(&self) -> &[u8] {
         &self.buf
     }
+}
+
+/// Cryptographic digest family supported by `rcevc-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashAlg {
+    /// BLAKE3 256-bit Merkle digest (default for internal RCE-VC keys).
+    Blake3,
+    /// SHA-256 (FIPS 180-4) digest.
+    Sha256,
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust BLAKE3 (256-bit, 1024-byte chunk Merkle tree, keyed & KDF modes)
+// ---------------------------------------------------------------------------
+
+const B3_CHUNK_START: u32 = 1 << 0;
+const B3_CHUNK_END: u32 = 1 << 1;
+const B3_PARENT: u32 = 1 << 2;
+const B3_ROOT: u32 = 1 << 3;
+const B3_KEYED_HASH: u32 = 1 << 4;
+const B3_DERIVE_KEY_CONTEXT: u32 = 1 << 5;
+const B3_DERIVE_KEY_MATERIAL: u32 = 1 << 6;
+
+const B3_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+fn b3_g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
+    s[d] = (s[d] ^ s[a]).rotate_right(16);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(12);
+    s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
+    s[d] = (s[d] ^ s[a]).rotate_right(8);
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] = (s[b] ^ s[c]).rotate_right(7);
+}
+
+fn b3_round(s: &mut [u32; 16], m: &[u32; 16]) {
+    b3_g(s, 0, 4, 8, 12, m[0], m[1]);
+    b3_g(s, 1, 5, 9, 13, m[2], m[3]);
+    b3_g(s, 2, 6, 10, 14, m[4], m[5]);
+    b3_g(s, 3, 7, 11, 15, m[6], m[7]);
+    b3_g(s, 0, 5, 10, 15, m[8], m[9]);
+    b3_g(s, 1, 6, 11, 12, m[10], m[11]);
+    b3_g(s, 2, 7, 8, 13, m[12], m[13]);
+    b3_g(s, 3, 4, 9, 14, m[14], m[15]);
+}
+
+fn b3_compress(
+    cv: &[u32; 8],
+    block_words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; 16] {
+    let mut s = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        H0[0],
+        H0[1],
+        H0[2],
+        H0[3],
+        counter as u32,
+        (counter >> 32) as u32,
+        block_len,
+        flags,
+    ];
+    let mut m = *block_words;
+    b3_round(&mut s, &m);
+    for _ in 0..6 {
+        let mut next = [0u32; 16];
+        for i in 0..16 {
+            next[i] = m[B3_PERM[i]];
+        }
+        m = next;
+        b3_round(&mut s, &m);
+    }
+    for i in 0..8 {
+        s[i] ^= s[i + 8];
+        s[i + 8] ^= cv[i];
+    }
+    s
+}
+
+fn b3_first8(out: &[u32; 16]) -> [u32; 8] {
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]
+}
+
+fn b3_words_from_le_bytes_32(bytes: &[u8; 32]) -> [u32; 8] {
+    let mut out = [0u32; 8];
+    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+        out[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    out
+}
+
+fn b3_words_from_block(block: &[u8; 64]) -> [u32; 16] {
+    let mut out = [0u32; 16];
+    for (i, chunk) in block.chunks_exact(4).enumerate() {
+        out[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct B3Output {
+    input_cv: [u32; 8],
+    block_words: [u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+}
+
+impl B3Output {
+    fn chaining_value(&self) -> [u32; 8] {
+        b3_first8(&b3_compress(
+            &self.input_cv,
+            &self.block_words,
+            self.counter,
+            self.block_len,
+            self.flags,
+        ))
+    }
+
+    fn root_digest(&self) -> Digest {
+        let words = b3_compress(
+            &self.input_cv,
+            &self.block_words,
+            0,
+            self.block_len,
+            self.flags | B3_ROOT,
+        );
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[4 * i..4 * i + 4].copy_from_slice(&words[i].to_le_bytes());
+        }
+        Digest(out)
+    }
+}
+
+struct B3Chunk {
+    cv: [u32; 8],
+    chunk_counter: u64,
+    block: [u8; 64],
+    block_len: u8,
+    blocks_compressed: u8,
+    flags: u32,
+}
+
+impl B3Chunk {
+    fn new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> Self {
+        Self {
+            cv: key_words,
+            chunk_counter,
+            block: [0u8; 64],
+            block_len: 0,
+            blocks_compressed: 0,
+            flags,
+        }
+    }
+
+    fn len(&self) -> usize {
+        64 * (self.blocks_compressed as usize) + (self.block_len as usize)
+    }
+
+    fn start_flag(&self) -> u32 {
+        if self.blocks_compressed == 0 {
+            B3_CHUNK_START
+        } else {
+            0
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        while !input.is_empty() {
+            if self.block_len == 64 {
+                let bw = b3_words_from_block(&self.block);
+                self.cv = b3_first8(&b3_compress(
+                    &self.cv,
+                    &bw,
+                    self.chunk_counter,
+                    64,
+                    self.flags | self.start_flag(),
+                ));
+                self.blocks_compressed += 1;
+                self.block = [0u8; 64];
+                self.block_len = 0;
+            }
+            let want = 64 - (self.block_len as usize);
+            let take = want.min(input.len());
+            self.block[self.block_len as usize..self.block_len as usize + take]
+                .copy_from_slice(&input[..take]);
+            self.block_len += take as u8;
+            input = &input[take..];
+        }
+    }
+
+    fn output(&self) -> B3Output {
+        B3Output {
+            input_cv: self.cv,
+            block_words: b3_words_from_block(&self.block),
+            counter: self.chunk_counter,
+            block_len: self.block_len as u32,
+            flags: self.flags | self.start_flag() | B3_CHUNK_END,
+        }
+    }
+}
+
+fn b3_parent_output(
+    left_cv: [u32; 8],
+    right_cv: [u32; 8],
+    key_words: [u32; 8],
+    flags: u32,
+) -> B3Output {
+    let mut bw = [0u32; 16];
+    bw[..8].copy_from_slice(&left_cv);
+    bw[8..16].copy_from_slice(&right_cv);
+    B3Output {
+        input_cv: key_words,
+        block_words: bw,
+        counter: 0,
+        block_len: 64,
+        flags: flags | B3_PARENT,
+    }
+}
+
+fn b3_hash_internal(key_words: [u32; 8], flags: u32, mut input: &[u8]) -> Digest {
+    let mut chunk = B3Chunk::new(key_words, 0, flags);
+    let mut cv_stack: Vec<[u32; 8]> = Vec::new();
+
+    while !input.is_empty() {
+        if chunk.len() == 1024 {
+            let mut new_cv = chunk.output().chaining_value();
+            let mut total_chunks = chunk.chunk_counter + 1;
+            while total_chunks & 1 == 0 {
+                let left = cv_stack.pop().unwrap_or(key_words);
+                new_cv = b3_parent_output(left, new_cv, key_words, flags).chaining_value();
+                total_chunks >>= 1;
+            }
+            cv_stack.push(new_cv);
+            chunk = B3Chunk::new(key_words, chunk.chunk_counter + 1, flags);
+        }
+        let want = 1024 - chunk.len();
+        let take = want.min(input.len());
+        chunk.update(&input[..take]);
+        input = &input[take..];
+    }
+
+    let mut out = chunk.output();
+    while let Some(left) = cv_stack.pop() {
+        out = b3_parent_output(left, out.chaining_value(), key_words, flags);
+    }
+    out.root_digest()
+}
+
+/// BLAKE3 256-bit digest of `data` (1024-byte Merkle chunk tree, zero external deps).
+pub fn blake3(data: &[u8]) -> Digest {
+    b3_hash_internal(H0, 0, data)
+}
+
+/// BLAKE3 keyed 256-bit MAC of `data` under 32-byte `key`.
+pub fn blake3_keyed(key: &[u8; 32], data: &[u8]) -> Digest {
+    b3_hash_internal(b3_words_from_le_bytes_32(key), B3_KEYED_HASH, data)
+}
+
+/// BLAKE3 context-separated key derivation (`DERIVE_KEY_CONTEXT` -> `DERIVE_KEY_MATERIAL`).
+pub fn blake3_derive_key(context: &str, material: &[u8]) -> Digest {
+    let ctx_key = b3_hash_internal(H0, B3_DERIVE_KEY_CONTEXT, context.as_bytes());
+    b3_hash_internal(b3_words_from_le_bytes_32(&ctx_key.0), B3_DERIVE_KEY_MATERIAL, material)
 }
 
 #[cfg(test)]
@@ -205,5 +496,62 @@ mod tests {
         let mut b = Enc::new("t");
         b.str("a").str("bc");
         assert_ne!(a.finish(), b.finish());
+        assert_ne!(a.finish_sha256(), b.finish_sha256());
+    }
+
+    #[test]
+    fn blake3_official_vectors_and_merkle_chunk_boundaries() {
+        // Official BLAKE3 reference test vectors (`input[i] = (i % 251) as u8`).
+        let pattern = |len: usize| -> Vec<u8> { (0..len).map(|i| (i % 251) as u8).collect() };
+        assert_eq!(
+            blake3(&pattern(0)).hex(),
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+        );
+        assert_eq!(
+            blake3(&pattern(1)).hex(),
+            "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213"
+        );
+        assert_eq!(
+            blake3(&pattern(64)).hex(),
+            "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"
+        );
+        assert_eq!(
+            blake3(&pattern(65)).hex(),
+            "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee"
+        );
+        assert_eq!(
+            blake3(&pattern(1024)).hex(),
+            "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"
+        );
+        assert_eq!(
+            blake3(&pattern(1025)).hex(),
+            "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+        );
+        assert_eq!(
+            blake3(&pattern(2048)).hex(),
+            "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a"
+        );
+        assert_eq!(
+            blake3(&pattern(2049)).hex(),
+            "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030"
+        );
+        assert_eq!(
+            blake3(&pattern(4096)).hex(),
+            "015094013f57a5277b59d8475c0501042c0b642e531b0a1c8f58d2163229e969"
+        );
+        assert_eq!(
+            blake3(b"abc").hex(),
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+        );
+
+        let key = *b"whats the Elvish word for friend";
+        assert_eq!(
+            blake3_keyed(&key, &pattern(0)).hex(),
+            "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26"
+        );
+        assert_eq!(
+            blake3_derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", &pattern(64)).hex(),
+            "a5c4a7053fa86b64746d4bb688d06ad1f02a18fce9afd3e818fefaa7126bf73e"
+        );
     }
 }

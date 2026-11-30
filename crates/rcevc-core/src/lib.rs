@@ -35,6 +35,6 @@ pub mod repo;
 
 pub use change::{apply, commutes, Change, Level, Op};
 pub use gate::{Authority, Checker, Evidence, FnChecker, Forbid, Gate, Scope, Statement};
-pub use hash::{sha256, Digest};
+pub use hash::{blake3, blake3_derive_key, blake3_keyed, sha256, Digest, HashAlg};
 pub use model::{diff, ApplyError, Draft, Edit, Slot, State, Unit, WfError};
 pub use repo::{verify_chain, CostTable, Entry, Gear, Outcome, Proposer, Reason, Receipt, Refusal, Repo, ReplayError};
